@@ -3,147 +3,163 @@ name: Build Birka Unsigned IPA
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
-    paths:
-      - 'Birka-iOS-cloud-build.zip'
-      - '.github/workflows/build-ios.yml'
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build unsigned IPA
     runs-on: macos-15
-    timeout-minutes: 40
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v4
 
-      - name: Extract Xcode project
+      - name: Find and extract project archive
         shell: bash
         run: |
           set -euo pipefail
 
-          if [[ ! -f Birka-iOS-cloud-build.zip ]]; then
-            echo "ERROR: ZIP archive not found."
-            exit 1
+          ZIP_FILE="$(find . -maxdepth 3 -type f -iname 'Birka-iOS-cloud-build.zip' | head -n 1)"
+
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Found archive: $ZIP_FILE"
+            mkdir -p source
+            unzip -q "$ZIP_FILE" -d source
+          else
+            mkdir -p source
+            shopt -s dotglob
+            for item in *; do
+              if [ "$item" != "source" ] && [ "$item" != ".git" ] && [ "$item" != ".github" ]; then
+                cp -R "$item" source/ 2>/dev/null || true
+              fi
+            done
           fi
 
-          mkdir -p "$RUNNER_TEMP/birka-extracted"
+          echo "Project files:"
+          find source -maxdepth 5 \( -name '*.xcodeproj' -o -name '*.xcworkspace' \) -print
 
-          unzip -oq Birka-iOS-cloud-build.zip \
-            -d "$RUNNER_TEMP/birka-extracted"
-
-          PROJECT="$(find "$RUNNER_TEMP/birka-extracted" \
-            -type d -name '*.xcodeproj' -print -quit)"
-
-          if [[ -z "$PROJECT" ]]; then
-            echo "ERROR: Xcode project not found."
-            unzip -l Birka-iOS-cloud-build.zip
-            exit 1
-          fi
-
-          if [[ ! -f "$PROJECT/project.pbxproj" ]]; then
-            echo "ERROR: project.pbxproj not found."
-            exit 1
-          fi
-
-          echo "PROJECT_FILE=$PROJECT" >> "$GITHUB_ENV"
-
-          echo "Project found: $PROJECT"
-
-      - name: Detect Xcode scheme
+      - name: Detect Xcode project and scheme
+        id: detect
         shell: bash
         run: |
           set -euo pipefail
 
-          xcodebuild -list -project "$PROJECT_FILE"
+          WORKSPACE="$(find source -name '*.xcworkspace' -not -path '*/Pods/*' | head -n 1)"
+          PROJECT="$(find source -name '*.xcodeproj' -not -path '*/Pods/*' | head -n 1)"
 
-          SCHEME="$(xcodebuild -list -json \
-            -project "$PROJECT_FILE" |
-            python3 -c '
-          import json, sys
-          data = json.load(sys.stdin)
-          schemes = data["project"]["schemes"]
-          if not schemes:
-              raise SystemExit("No Xcode schemes found")
-          print("Birka" if "Birka" in schemes else schemes[0])
+          if [ -n "$WORKSPACE" ]; then
+            echo "Using workspace: $WORKSPACE"
+            echo "TYPE=workspace" >> "$GITHUB_OUTPUT"
+            echo "PATH=$WORKSPACE" >> "$GITHUB_OUTPUT"
+            INFO="$(xcodebuild -list -json -workspace "$WORKSPACE")"
+          elif [ -n "$PROJECT" ]; then
+            echo "Using project: $PROJECT"
+            echo "TYPE=project" >> "$GITHUB_OUTPUT"
+            echo "PATH=$PROJECT" >> "$GITHUB_OUTPUT"
+            INFO="$(xcodebuild -list -json -project "$PROJECT")"
+          else
+            echo "ERROR: Xcode project or workspace not found."
+            exit 1
+          fi
+
+          SCHEME="$(echo "$INFO" | jq -r '
+            .workspace.schemes[0] //
+            .project.schemes[0] //
+            empty
           ')"
 
-          echo "SCHEME=$SCHEME" >> "$GITHUB_ENV"
-
-          echo "Selected scheme: $SCHEME"
-
-      - name: Build unsigned iOS application
-        shell: bash
-        run: |
-          set -o pipefail
-
-          DERIVED_DATA="$RUNNER_TEMP/BirkaBuild"
-
-          xcodebuild \
-            -project "$PROJECT_FILE" \
-            -scheme "$SCHEME" \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath "$DERIVED_DATA" \
-            build \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            2>&1 | tee "$RUNNER_TEMP/build.log"
-
-          echo "Unsigned build completed."
-
-          APP_PATH="$(
-            find "$DERIVED_DATA/Build/Products/Release-iphoneos" \
-              -maxdepth 1 \
-              -type d \
-              -name '*.app' \
-              -print -quit
-          )"
-
-          if [[ -z "$APP_PATH" ]]; then
-            echo "ERROR: Application .app not found."
+          if [ -z "$SCHEME" ]; then
+            echo "ERROR: No build scheme found."
+            echo "$INFO"
             exit 1
           fi
 
-          echo "APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
+          echo "Selected scheme: $SCHEME"
+          echo "SCHEME=$SCHEME" >> "$GITHUB_OUTPUT"
 
-          echo "Application found: $APP_PATH"
-
-      - name: Package unsigned IPA
+      - name: Build unsigned iOS archive
         shell: bash
         run: |
           set -euo pipefail
 
-          PACKAGE_DIR="$RUNNER_TEMP/ipa-package"
+          TYPE="${{ steps.detect.outputs.TYPE }}"
+          PROJECT_PATH="${{ steps.detect.outputs.PATH }}"
+          SCHEME="${{ steps.detect.outputs.SCHEME }}"
 
-          mkdir -p "$PACKAGE_DIR/Payload"
-          mkdir -p dist
+          if [ "$TYPE" = "workspace" ]; then
+            TARGET_ARGS=(-workspace "$PROJECT_PATH")
+          else
+            TARGET_ARGS=(-project "$PROJECT_PATH")
+          fi
 
-          cp -R "$APP_PATH" "$PACKAGE_DIR/Payload/"
+          xcodebuild archive \
+            "${TARGET_ARGS[@]}" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Birka.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            | tee "$RUNNER_TEMP/build.log" \
+            | xcbeautify || {
+              echo "Build failed. Last build log lines:"
+              tail -n 100 "$RUNNER_TEMP/build.log"
+              exit 1
+            }
 
-          cd "$PACKAGE_DIR"
+      - name: Verify app and create IPA
+        shell: bash
+        run: |
+          set -euo pipefail
 
-          zip -qry "$GITHUB_WORKSPACE/dist/Birka-unsigned.ipa" \
-            Payload
+          APP="$(find "$RUNNER_TEMP/Birka.xcarchive/Products/Applications" -maxdepth 1 -name '*.app' -type d | head -n 1)"
 
-          if [[ ! -s "$GITHUB_WORKSPACE/dist/Birka-unsigned.ipa" ]]; then
-            echo "ERROR: IPA was not created."
+          if [ -z "$APP" ]; then
+            echo "ERROR: No .app found in archive."
+            find "$RUNNER_TEMP/Birka.xcarchive" -maxdepth 5 -print
             exit 1
           fi
 
-          echo "Unsigned IPA created."
+          INFO="$APP/Info.plist"
 
-          unzip -l "$GITHUB_WORKSPACE/dist/Birka-unsigned.ipa"
+          if [ ! -f "$INFO" ]; then
+            echo "ERROR: Info.plist missing."
+            exit 1
+          fi
 
-      - name: Upload unsigned IPA
-        uses: actions/upload-artifact@v5
+          EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$INFO")
+
+          if [ -z "$EXECUTABLE" ] || [ ! -s "$APP/$EXECUTABLE" ]; then
+            echo "ERROR: App executable missing or empty."
+            ls -lah "$APP"
+            exit 1
+          fi
+
+          echo "App: $APP"
+          echo "Executable: $EXECUTABLE"
+          echo "App size:"
+          du -sh "$APP"
+
+          mkdir -p dist/Payload
+          cp -R "$APP" dist/Payload/
+
+          cd dist
+          zip -qry Birka-unsigned.ipa Payload
+
+          echo "IPA size:"
+          ls -lh Birka-unsigned.ipa
+
+          SIZE=$(stat -f%z Birka-unsigned.ipa)
+          if [ "$SIZE" -lt 1000000 ]; then
+            echo "ERROR: IPA is suspiciously small: $SIZE bytes"
+            exit 1
+          fi
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
         with:
           name: Birka-Unsigned-IPA
           path: dist/Birka-unsigned.ipa
