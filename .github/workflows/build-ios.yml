@@ -33,7 +33,10 @@ jobs:
         run: |
           set -euo pipefail
 
-          test -f Birka-iOS-cloud-build.zip
+          if [[ ! -f Birka-iOS-cloud-build.zip ]]; then
+            echo "ERROR: ZIP archive not found."
+            exit 1
+          fi
 
           mkdir -p "$RUNNER_TEMP/birka-extracted"
 
@@ -49,14 +52,20 @@ jobs:
             exit 1
           fi
 
-          test -f "$PROJECT/project.pbxproj"
+          if [[ ! -f "$PROJECT/project.pbxproj" ]]; then
+            echo "ERROR: project.pbxproj not found."
+            exit 1
+          fi
 
           echo "PROJECT_FILE=$PROJECT" >> "$GITHUB_ENV"
+          echo "Xcode project found: $PROJECT"
 
       - name: Detect Xcode scheme
         shell: bash
         run: |
           set -euo pipefail
+
+          xcodebuild -list -project "$PROJECT_FILE"
 
           SCHEME="$(xcodebuild -list -json \
             -project "$PROJECT_FILE" |
@@ -70,6 +79,7 @@ jobs:
           ')"
 
           echo "SCHEME=$SCHEME" >> "$GITHUB_ENV"
+          echo "Selected scheme: $SCHEME"
 
       - name: Validate GitHub Secrets
         shell: bash
@@ -94,6 +104,8 @@ jobs:
             fi
           done
 
+          echo "All required secrets are present."
+
       - name: Install signing certificate and profile
         shell: bash
         env:
@@ -105,6 +117,8 @@ jobs:
 
           KEYCHAIN="$RUNNER_TEMP/birka.keychain-db"
           KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+
+          echo "Decoding signing certificate..."
 
           printf '%s' "$P12_BASE64" |
             base64 -D > "$RUNNER_TEMP/signing.p12"
@@ -122,6 +136,22 @@ jobs:
             exit 1
           fi
 
+          echo "Checking P12 certificate and password..."
+
+          if ! openssl pkcs12 \
+            -in "$RUNNER_TEMP/signing.p12" \
+            -passin env:P12_PASSWORD \
+            -info -noout \
+            2>"$RUNNER_TEMP/p12-check.log"; then
+            echo "ERROR: P12 validation failed."
+            cat "$RUNNER_TEMP/p12-check.log"
+            exit 1
+          fi
+
+          echo "P12 validation successful."
+
+          echo "Creating temporary keychain..."
+
           security create-keychain \
             -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
 
@@ -131,10 +161,11 @@ jobs:
           security unlock-keychain \
             -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
 
+          echo "Importing signing certificate..."
+
           security import "$RUNNER_TEMP/signing.p12" \
             -P "$P12_PASSWORD" \
             -A \
-            -t agg \
             -f pkcs12 \
             -k "$KEYCHAIN"
 
@@ -147,8 +178,12 @@ jobs:
           security list-keychains \
             -d user -s "$KEYCHAIN"
 
+          echo "Checking code signing identity..."
+
           security find-identity \
             -v -p codesigning "$KEYCHAIN"
+
+          echo "Checking provisioning profile..."
 
           security cms -D \
             -i "$RUNNER_TEMP/profile.mobileprovision" \
@@ -172,27 +207,29 @@ jobs:
               "$RUNNER_TEMP/profile.plist"
           )
 
-          [[ "$ACTUAL_UUID" == "$PROFILE_UUID" ]] || {
-            echo "Provisioning profile UUID mismatch."
+          if [[ "$ACTUAL_UUID" != "$PROFILE_UUID" ]]; then
+            echo "ERROR: Provisioning profile UUID mismatch."
             exit 1
-          }
+          fi
 
-          [[ "$ACTUAL_TEAM" == "$TEAM_ID" ]] || {
-            echo "Team ID mismatch."
+          if [[ "$ACTUAL_TEAM" != "$TEAM_ID" ]]; then
+            echo "ERROR: Team ID mismatch."
             exit 1
-          }
+          fi
 
-          [[ "$ACTUAL_APP_ID" == "$TEAM_ID.$BUNDLE_ID" ]] || {
-            echo "Bundle ID mismatch."
+          if [[ "$ACTUAL_APP_ID" != "$TEAM_ID.$BUNDLE_ID" ]]; then
+            echo "ERROR: Bundle ID mismatch."
             echo "Profile ID: $ACTUAL_APP_ID"
             exit 1
-          }
+          fi
 
           mkdir -p \
             "$HOME/Library/MobileDevice/Provisioning Profiles"
 
           cp "$RUNNER_TEMP/profile.mobileprovision" \
             "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
+
+          echo "Certificate and profile installed successfully."
 
       - name: Archive iOS application
         shell: bash
@@ -260,6 +297,7 @@ jobs:
           fi
 
           mkdir -p dist
+
           cp "$IPA_PATH" dist/Birka.ipa
 
           echo "IPA successfully created."
