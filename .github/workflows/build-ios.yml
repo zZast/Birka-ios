@@ -12,7 +12,7 @@ permissions:
 jobs:
   build:
     name: Build and sign IPA
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 40
     env:
       BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
