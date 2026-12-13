@@ -1,480 +1,290 @@
-name: Собрать IPA
 
-# Всё приложение в одном файле: шаг «Исходники» создаёт файлы проекта прямо на раннере.
-# Запуск с телефона: репозиторий → Actions → «Собрать IPA» → Run workflow.
+name: Build Birka IPA
 
 on:
   workflow_dispatch:
-    inputs:
-      birka_url:
-        description: 'Адрес «Бирки» (https://…)'
-        required: true
-        default: 'https://example.ru'
-      bundle_id:
-        description: 'Bundle ID — должен совпадать с APNS_TOPIC на сервере'
-        required: true
-        default: 'ru.birka.app'
-      version:
-        description: 'Версия'
-        required: true
-        default: '1.0.0'
-      mode:
-        description: 'unsigned = без подписи, signed = подписать в облаке'
-        required: true
-        default: 'unsigned'
-        type: choice
-        options:
-          - unsigned
-          - signed
+  push:
+    branches:
+      - main
+    paths:
+      - 'Birka-iOS-cloud-build.zip'
+      - '.github/workflows/build-ios.yml'
+
+permissions:
+  contents: read
 
 jobs:
   build:
-    runs-on: macos-14
-    timeout-minutes: 30
+    name: Build and sign IPA
+    runs-on: macos-15
+    timeout-minutes: 40
+
+    env:
+      BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
+      TEAM_ID: ${{ secrets.TEAM_ID }}
+      PROFILE_UUID: ${{ secrets.PROFILE_UUID }}
+
     steps:
-      - name: Исходники
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Extract Xcode project
+        shell: bash
         run: |
           set -euo pipefail
-          mkdir -p Sources
-          cat > Sources/AppConfig.swift <<'SRC_EOF'
-          import Foundation
 
-          enum AppConfig {
-              /// Адрес «Бирки» задан в Info.plist (ключ BirkaURL)
-              static let baseURL: URL = {
-                  let s = (Bundle.main.object(forInfoDictionaryKey: "BirkaURL") as? String) ?? "https://example.ru"
-                  return URL(string: s) ?? URL(string: "https://example.ru")!
-              }()
+          test -f Birka-iOS-cloud-build.zip
+          mkdir -p "$RUNNER_TEMP/birka-extracted"
+          unzip -oq Birka-iOS-cloud-build.zip -d "$RUNNER_TEMP/birka-extracted"
 
-              /// Имя сессионной cookie «Бирки»: по её появлению понимаем, что человек вошёл
-              static let sessionCookie = "t"
-
-              static func url(_ path: String) -> URL {
-                  URL(string: path, relativeTo: baseURL) ?? baseURL
-              }
-          }
-          SRC_EOF
-          cat > Sources/AppDelegate.swift <<'SRC_EOF'
-          import UIKit
-          import UserNotifications
-
-          @main
-          class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterDelegate {
-              var window: UIWindow?
-
-              func application(_ application: UIApplication,
-                               didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-                  window = UIWindow(frame: UIScreen.main.bounds)
-                  window?.rootViewController = WebViewController()
-                  window?.makeKeyAndVisible()
-                  UNUserNotificationCenter.current().delegate = self
-                  return true
-              }
-
-              // MARK: - APNs
-
-              func application(_ application: UIApplication,
-                               didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
-                  let hex = deviceToken.map { String(format: "%02x", $0) }.joined()
-                  print("APNs: номер устройства получен (\(hex.count) символов)")
-                  UserDefaults.standard.set(hex, forKey: "apns_token")
-                  DeviceRegistrar.register(hex)
-              }
-
-              func application(_ application: UIApplication,
-                               didFailToRegisterForRemoteNotificationsWithError error: Error) {
-                  print("APNs: не удалось получить номер устройства — \(error.localizedDescription)")
-              }
-
-              // Уведомление пришло, пока приложение открыто
-              func userNotificationCenter(_ center: UNUserNotificationCenter,
-                                          willPresent notification: UNNotification,
-                                          withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-                  completionHandler([.banner, .sound, .badge])
-              }
-
-              // Нажали на уведомление — открываем нужный экран
-              func userNotificationCenter(_ center: UNUserNotificationCenter,
-                                          didReceive response: UNNotificationResponse,
-                                          withCompletionHandler completionHandler: @escaping () -> Void) {
-                  if let path = response.notification.request.content.userInfo["u"] as? String {
-                      WebViewController.shared?.open(path)
-                  }
-                  completionHandler()
-              }
-          }
-          SRC_EOF
-          cat > Sources/DeviceRegistrar.swift <<'SRC_EOF'
-          import Foundation
-          import WebKit
-
-          /// Сообщает серверу номер устройства Apple: на нём работает POST /api/sub/native.
-          /// Cookie сессии лежит в хранилище WKWebView, поэтому её нужно перенести в запрос вручную.
-          enum DeviceRegistrar {
-              static func register(_ token: String) {
-                  WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
-                      let cfg = URLSessionConfiguration.default
-                      cookies.forEach { cfg.httpCookieStorage?.setCookie($0) }
-                      var req = URLRequest(url: AppConfig.url("/api/sub/native"))
-                      req.httpMethod = "POST"
-                      req.timeoutInterval = 20
-                      req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                      req.httpBody = try? JSONSerialization.data(withJSONObject: ["token": token, "platform": "ios"])
-                      URLSession(configuration: cfg).dataTask(with: req) { data, resp, err in
-                          if let err = err {
-                              print("APNs: номер не отправлен — \(err.localizedDescription)")
-                              return
-                          }
-                          guard let http = resp as? HTTPURLResponse else { return }
-                          let text = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                          print("APNs: сервер ответил \(http.statusCode) \(text.prefix(120))")
-                          UserDefaults.standard.set(http.statusCode == 200, forKey: "apns_registered")
-                      }.resume()
-                  }
-              }
-
-              static func unregister(_ token: String) {
-                  WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
-                      let cfg = URLSessionConfiguration.default
-                      cookies.forEach { cfg.httpCookieStorage?.setCookie($0) }
-                      var req = URLRequest(url: AppConfig.url("/api/unsub/native"))
-                      req.httpMethod = "POST"
-                      req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                      req.httpBody = try? JSONSerialization.data(withJSONObject: ["token": token])
-                      URLSession(configuration: cfg).dataTask(with: req).resume()
-                  }
-              }
-          }
-          SRC_EOF
-          cat > Sources/WebViewController.swift <<'SRC_EOF'
-          import UIKit
-          import WebKit
-          import UserNotifications
-
-          /// Оболочка: WKWebView показывает «Бирку», нативные части — только уведомления и внешние ссылки.
-          final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
-              static weak var shared: WebViewController?
-
-              private var web: WKWebView!
-              private var askedPush = false
-
-              override func viewDidLoad() {
-                  super.viewDidLoad()
-                  WebViewController.shared = self
-
-                  let cfg = WKWebViewConfiguration()
-                  cfg.websiteDataStore = .default()
-                  cfg.allowsInlineMediaPlayback = true
-                  cfg.mediaTypesRequiringUserActionForPlayback = []
-                  cfg.defaultWebpagePreferences.allowsContentJavaScript = true
-
-                  web = WKWebView(frame: view.bounds, configuration: cfg)
-                  web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-                  web.navigationDelegate = self
-                  web.uiDelegate = self
-                  web.scrollView.contentInsetAdjustmentBehavior = .never   // как в standalone-PWA
-                  web.isOpaque = false
-                  web.backgroundColor = UIColor(red: 0.051, green: 0.039, blue: 0.122, alpha: 1)   // #0d0a1f
-                  web.scrollView.backgroundColor = web.backgroundColor
-                  web.allowsBackForwardNavigationGestures = true
-
-                  view.addSubview(web)
-                  web.load(URLRequest(url: AppConfig.baseURL))
-              }
-
-              /// Открыть путь внутри приложения (например, из уведомления)
-              func open(_ path: String) {
-                  if path.hasPrefix("http") {
-                      if let u = URL(string: path) { web.load(URLRequest(url: u)) }
-                  } else {
-                      web.load(URLRequest(url: AppConfig.url(path)))
-                  }
-              }
-
-              override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
-
-              // MARK: - WKNavigationDelegate
-
-              func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-                  askPushIfSignedIn()
-              }
-
-              /// Уведомления просим один раз и только после входа
-              private func askPushIfSignedIn() {
-                  guard !askedPush else { return }
-                  WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
-                      guard let self else { return }
-                      let signed = cookies.contains { $0.name == AppConfig.sessionCookie && !$0.value.isEmpty }
-                      guard signed else { return }
-                      DispatchQueue.main.async { self.requestPush() }
-                  }
-              }
-
-              private func requestPush() {
-                  askedPush = true
-                  let center = UNUserNotificationCenter.current()
-                  center.getNotificationSettings { settings in
-                      switch settings.authorizationStatus {
-                      case .authorized, .provisional, .ephemeral:
-                          DispatchQueue.main.async { UIApplication.shared.registerForRemoteNotifications() }
-                      case .notDetermined:
-                          center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
-                              guard granted else { return }
-                              DispatchQueue.main.async { UIApplication.shared.registerForRemoteNotifications() }
-                          }
-                      default:
-                          break   // отказано — не переспрашиваем
-                      }
-                  }
-              }
-
-              // Внешние ссылки, почта и телефон — в системные приложения
-              func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
-                           decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-                  guard let url = action.request.url else { return decisionHandler(.allow) }
-                  let scheme = url.scheme?.lowercased() ?? ""
-                  let sameHost = url.host?.lowercased() == AppConfig.baseURL.host?.lowercased()
-                  if !sameHost || !["http", "https", "about", "file"].contains(scheme) {
-                      if action.navigationType == .linkActivated {
-                          UIApplication.shared.open(url)
-                          return decisionHandler(.cancel)
-                      }
-                  }
-                  decisionHandler(.allow)
-              }
-
-              // MARK: - WKUIDelegate
-
-              /// target="_blank" — в этом же окне, а не в пустой вкладке
-              func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
-                           for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-                  if let url = navigationAction.request.url { webView.load(URLRequest(url: url)) }
-                  return nil
-              }
-
-              func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
-                           initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
-                  let a = UIAlertController(title: nil, message: message, preferredStyle: .alert)
-                  a.addAction(UIAlertAction(title: "ОК", style: .default) { _ in completionHandler() })
-                  present(a, animated: true)
-              }
-
-              func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
-                           initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
-                  let a = UIAlertController(title: nil, message: message, preferredStyle: .alert)
-                  a.addAction(UIAlertAction(title: "Отмена", style: .cancel) { _ in completionHandler(false) })
-                  a.addAction(UIAlertAction(title: "ОК", style: .default) { _ in completionHandler(true) })
-                  present(a, animated: true)
-              }
-          }
-          SRC_EOF
-          cat > Sources/Info.plist <<'SRC_EOF'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-              <key>CFBundleDevelopmentRegion</key>
-              <string>ru</string>
-              <key>CFBundleDisplayName</key>
-              <string>Бирки</string>
-              <key>CFBundleExecutable</key>
-              <string>$(EXECUTABLE_NAME)</string>
-              <key>CFBundleIdentifier</key>
-              <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
-              <key>CFBundleInfoDictionaryVersion</key>
-              <string>6.0</string>
-              <key>CFBundleName</key>
-              <string>$(PRODUCT_NAME)</string>
-              <key>CFBundlePackageType</key>
-              <string>APPL</string>
-              <key>CFBundleShortVersionString</key>
-              <string>$(MARKETING_VERSION)</string>
-              <key>CFBundleVersion</key>
-              <string>$(CURRENT_PROJECT_VERSION)</string>
-              <key>LSRequiresIPhoneOS</key>
-              <true/>
-              <key>UIRequiredDeviceCapabilities</key>
-              <array>
-                  <string>arm64</string>
-              </array>
-              <key>UILaunchScreen</key>
-              <dict/>
-              <key>UIStatusBarStyle</key>
-              <string>UIStatusBarStyleLightContent</string>
-              <key>UIViewControllerBasedStatusBarAppearance</key>
-              <true/>
-              <key>UISupportedInterfaceOrientations</key>
-              <array>
-                  <string>UIInterfaceOrientationPortrait</string>
-              </array>
-              <key>UIBackgroundModes</key>
-              <array>
-                  <string>remote-notification</string>
-              </array>
-              <key>BirkaURL</key>
-              <string>$(BIRKA_URL)</string>
-              <key>NSCameraUsageDescription</key>
-              <string>Съёмка накладных и QR-кодов прямо в приложении</string>
-              <key>NSMicrophoneUsageDescription</key>
-              <string>Запись голосовых сообщений</string>
-              <key>NSPhotoLibraryUsageDescription</key>
-              <string>Выбор фото для накладных и аватара</string>
-              <key>NSPhotoLibraryAddUsageDescription</key>
-              <string>Сохранение фото и документов</string>
-              <key>NSLocationWhenInUseUsageDescription</key>
-              <string>Определение ближайшего пункта приёма</string>
-          </dict>
-          </plist>
-          SRC_EOF
-          cat > Sources/Birka.entitlements <<'SRC_EOF'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-              <!-- development — для Ad Hoc и разработки, production — для TestFlight, App Store и Enterprise.
-                   Значение должно совпадать с профилем; при несовпадении push молча не работает. -->
-              <key>aps-environment</key>
-              <string>$(APS_ENVIRONMENT)</string>
-          </dict>
-          </plist>
-          SRC_EOF
-          cat > project.yml <<'SRC_EOF'
-          name: Birka
-          options:
-            bundleIdPrefix: ru.birka
-            deploymentTarget:
-              iOS: "15.0"
-            createIntermediateGroups: true
-
-          settings:
-            base:
-              MARKETING_VERSION: "1.0.0"
-              CURRENT_PROJECT_VERSION: "1"
-              SWIFT_VERSION: "5.0"
-              TARGETED_DEVICE_FAMILY: "1,2"
-              ENABLE_BITCODE: NO
-              APS_ENVIRONMENT: development        # production — для TestFlight / App Store / Enterprise
-              BIRKA_URL: https://example.ru       # адрес «Бирки»
-
-          targets:
-            Birka:
-              type: application
-              platform: iOS
-              sources:
-                - path: Sources
-                  excludes:
-                    - Info.plist
-                    - Birka.entitlements
-              info:
-                path: Sources/Info.plist
-              entitlements:
-                path: Sources/Birka.entitlements
-              settings:
-                base:
-                  PRODUCT_BUNDLE_IDENTIFIER: ru.birka.app     # должен совпадать с APNS_TOPIC на сервере
-                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-                  CODE_SIGN_STYLE: Manual
-          SRC_EOF
-
-      - name: Иконки
-        run: |
-          set -euo pipefail
-          D="Sources/Assets.xcassets/AppIcon.appiconset"
-          mkdir -p "$D"
-          printf '%s' 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mPg5ZIHAABeADf1EUW/AAAAAElFTkSuQmCC' | base64 --decode > "$RUNNER_TEMP/px.png"
-          sips -z 1024 1024 "$RUNNER_TEMP/px.png" --out "$RUNNER_TEMP/base.png" >/dev/null
-          for pair in 40:Icon-20@2x 60:Icon-20@3x 58:Icon-29@2x 87:Icon-29@3x \
-                      80:Icon-40@2x 120:Icon-40@3x 120:Icon-60@2x 180:Icon-60@3x \
-                      20:Icon-20@1x 29:Icon-29@1x 40:Icon-40@1x 76:Icon-76@1x \
-                      152:Icon-76@2x 167:Icon-83.5@2x; do
-            px="${pair%%:*}"; name="${pair##*:}"
-            sips -z "$px" "$px" "$RUNNER_TEMP/base.png" --out "$D/$name.png" >/dev/null
-          done
-          cp "$RUNNER_TEMP/base.png" "$D/Icon-1024.png"
-          printf '{"images":[],"info":{"author":"xcode","version":1}}' > "$D/Contents.json"
-          echo "иконок: $(ls "$D" | wc -l)"
-
-      - name: Инструменты
-        run: |
-          brew install xcodegen
-          xcodegen generate
-          xcodebuild -version
-
-      - name: Сборка без подписи
-        if: inputs.mode == 'unsigned'
-        run: |
-          set -euo pipefail
-          xcodebuild -project Birka.xcodeproj -scheme Birka -configuration Release \
-            -sdk iphoneos -destination 'generic/platform=iOS' \
-            -archivePath build/Birka.xcarchive archive \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            PRODUCT_BUNDLE_IDENTIFIER="${{ inputs.bundle_id }}" \
-            BIRKA_URL="${{ inputs.birka_url }}" \
-            MARKETING_VERSION="${{ inputs.version }}" \
-            CURRENT_PROJECT_VERSION="${{ github.run_number }}" | tail -25
-          mkdir -p build/Payload
-          cp -R build/Birka.xcarchive/Products/Applications/Birka.app build/Payload/
-          cd build && zip -r -q Birka.ipa Payload && ls -lh Birka.ipa
-
-      - name: Сертификат и профиль
-        if: inputs.mode == 'signed'
-        env:
-          CERT_B64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
-          PROFILE_B64: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
-          P12_PASS: ${{ secrets.P12_PASSWORD }}
-          KEYCHAIN_PASS: ${{ secrets.KEYCHAIN_PASSWORD }}
-        run: |
-          set -euo pipefail
-          if [ -z "${CERT_B64:-}" ] || [ -z "${PROFILE_B64:-}" ]; then
-            echo "Нет секретов BUILD_CERTIFICATE_BASE64 / PROVISIONING_PROFILE_BASE64"
+          PROJECT="$(find "$RUNNER_TEMP/birka-extracted" -type d -name '*.xcodeproj' -print -quit)"
+          if [[ -z "$PROJECT" ]]; then
+            echo "ERROR: Xcode project bundle not found."
+            unzip -l Birka-iOS-cloud-build.zip
             exit 1
           fi
-          printf '%s' "$CERT_B64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          printf '%s' "$PROFILE_B64" | base64 --decode > "$RUNNER_TEMP/profile.mobileprovision"
-          K="$RUNNER_TEMP/build.keychain-db"
-          security create-keychain -p "$KEYCHAIN_PASS" "$K"
-          security set-keychain-settings -lut 21600 "$K"
-          security unlock-keychain -p "$KEYCHAIN_PASS" "$K"
-          security import "$RUNNER_TEMP/cert.p12" -P "$P12_PASS" -A -t cert -f pkcs12 -k "$K"
-          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$K" >/dev/null
-          security list-keychain -d user -s "$K"
-          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
-          cp "$RUNNER_TEMP/profile.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/"
-          security cms -D -i "$RUNNER_TEMP/profile.mobileprovision" > "$RUNNER_TEMP/p.plist"
-          echo "PROFILE_NAME=$(/usr/libexec/PlistBuddy -c 'Print Name' "$RUNNER_TEMP/p.plist")" >> "$GITHUB_ENV"
 
-      - name: Сборка с подписью
-        if: inputs.mode == 'signed'
-        env:
-          TEAM_ID: ${{ secrets.TEAM_ID }}
-          METHOD: ${{ secrets.EXPORT_METHOD }}
+          test -f "$PROJECT/project.pbxproj"
+          echo "PROJECT_FILE=$PROJECT" >> "$GITHUB_ENV"
+
+      - name: Fix CFBundleExecutable in app Info.plist
+        shell: bash
         run: |
           set -euo pipefail
-          xcodebuild -project Birka.xcodeproj -scheme Birka -configuration Release \
-            -destination 'generic/platform=iOS' -archivePath build/Birka.xcarchive archive \
-            CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="$TEAM_ID" \
-            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME" \
-            PRODUCT_BUNDLE_IDENTIFIER="${{ inputs.bundle_id }}" \
-            BIRKA_URL="${{ inputs.birka_url }}" \
-            MARKETING_VERSION="${{ inputs.version }}" \
-            CURRENT_PROJECT_VERSION="${{ github.run_number }}" | tail -25
-          EO="$RUNNER_TEMP/ExportOptions.plist"
-          /usr/libexec/PlistBuddy -c "Add :method string $METHOD" \
-            -c "Add :signingStyle string manual" -c "Add :teamID string $TEAM_ID" \
-            -c "Add :provisioningProfiles dict" \
-            -c "Add :provisioningProfiles:${{ inputs.bundle_id }} string $PROFILE_NAME" \
-            -c "Add :compileBitcode bool false" -c "Add :stripSwiftSymbols bool true" "$EO"
-          xcodebuild -exportArchive -archivePath build/Birka.xcarchive \
-            -exportPath build/ipa -exportOptionsPlist "$EO" | tail -15
 
-      - name: Отдать файл
+          PLIST="$(find "$RUNNER_TEMP/birka-extracted" -path '*/Birka/Info.plist' -print -quit)"
+          if [[ -z "$PLIST" ]]; then
+            PLIST="$(find "$RUNNER_TEMP/birka-extracted" -name Info.plist -print -quit)"
+          fi
+
+          if [[ -z "$PLIST" ]]; then
+            echo "ERROR: Info.plist not found."
+            exit 1
+          fi
+
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleExecutable Birka' "$PLIST" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c 'Add :CFBundleExecutable string Birka' "$PLIST"
+
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST"
+
+      - name: Detect Xcode scheme
+        shell: bash
         run: |
-          mkdir -p out
-          find build -name '*.ipa' -exec cp {} out/ \;
-          ls -lh out/
+          set -euo pipefail
 
-      - uses: actions/upload-artifact@v4
+          SCHEME="$(xcodebuild -list -json -project "$PROJECT_FILE" |
+            python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          schemes = data["project"]["schemes"]
+          if not schemes:
+              raise SystemExit("No Xcode schemes found")
+          print("Birka" if "Birka" in schemes else schemes[0])
+          ')"
+
+          echo "SCHEME=$SCHEME" >> "$GITHUB_ENV"
+
+      - name: Validate GitHub Secrets
+        shell: bash
+        env:
+          P12_BASE64: ${{ secrets.P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          MOBILEPROVISION_BASE64: ${{ secrets.MOBILEPROVISION_BASE64 }}
+        run: |
+          set -euo pipefail
+
+          for key in \
+            P12_BASE64 \
+            P12_PASSWORD \
+            MOBILEPROVISION_BASE64 \
+            BUNDLE_ID \
+            TEAM_ID \
+            PROFILE_UUID
+          do
+            if [[ -z "${!key:-}" ]]; then
+              echo "Missing GitHub Secret: $key"
+              exit 1
+            fi
+          done
+
+          echo "All secrets are present."
+
+      - name: Install signing certificate and profile
+        shell: bash
+        env:
+          P12_BASE64: ${{ secrets.P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          MOBILEPROVISION_BASE64: ${{ secrets.MOBILEPROVISION_BASE64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          KEYCHAIN="$RUNNER_TEMP/birka.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+
+          printf '%s' "$P12_BASE64" | base64 -D > "$RUNNER_TEMP/signing.p12"
+          printf '%s' "$MOBILEPROVISION_BASE64" | base64 -D > "$RUNNER_TEMP/profile.mobileprovision"
+
+          openssl pkcs12 \
+            -in "$RUNNER_TEMP/signing.p12" \
+            -passin env:P12_PASSWORD \
+            -info -noout
+
+          openssl pkcs12 \
+            -in "$RUNNER_TEMP/signing.p12" \
+            -passin env:P12_PASSWORD \
+            -nodes \
+            -out "$RUNNER_TEMP/signing.pem"
+
+          openssl pkcs12 \
+            -export \
+            -in "$RUNNER_TEMP/signing.pem" \
+            -out "$RUNNER_TEMP/signing-apple.p12" \
+            -passout env:P12_PASSWORD \
+            -keypbe PBE-SHA1-3DES \
+            -certpbe PBE-SHA1-3DES \
+            -macalg sha1
+
+          rm -f "$RUNNER_TEMP/signing.pem"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+
+          security import "$RUNNER_TEMP/signing-apple.p12" \
+            -P "$P12_PASSWORD" \
+            -f pkcs12 \
+            -k "$KEYCHAIN" \
+            -A
+
+          security set-key-partition-list \
+            -S apple-tool:,apple: \
+            -s \
+            -k "$KEYCHAIN_PASSWORD" \
+            "$KEYCHAIN"
+
+          security list-keychains -d user -s "$KEYCHAIN"
+          security find-identity -v -p codesigning "$KEYCHAIN"
+
+          security cms -D \
+            -i "$RUNNER_TEMP/profile.mobileprovision" \
+            > "$RUNNER_TEMP/profile.plist"
+
+          ACTUAL_UUID=$(/usr/libexec/PlistBuddy -c 'Print UUID' "$RUNNER_TEMP/profile.plist")
+          ACTUAL_TEAM=$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$RUNNER_TEMP/profile.plist")
+          ACTUAL_APP_ID=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$RUNNER_TEMP/profile.plist")
+
+          [[ "$ACTUAL_UUID" == "$PROFILE_UUID" ]] || {
+            echo "ERROR: UUID mismatch."
+            exit 1
+          }
+
+          [[ "$ACTUAL_TEAM" == "$TEAM_ID" ]] || {
+            echo "ERROR: Team ID mismatch."
+            exit 1
+          }
+
+          [[ "$ACTUAL_APP_ID" == "$TEAM_ID.$BUNDLE_ID" ]] || {
+            echo "ERROR: Bundle ID mismatch."
+            echo "Profile ID: $ACTUAL_APP_ID"
+            exit 1
+          }
+
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+
+          cp "$RUNNER_TEMP/profile.mobileprovision" \
+            "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
+
+          echo "Certificate and profile installed successfully."
+
+      - name: Archive iOS application
+        shell: bash
+        run: |
+          set -o pipefail
+
+          xcodebuild \
+            -project "$PROJECT_FILE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Birka.xcarchive" \
+            archive \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY='Apple Distribution' \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_UUID" \
+            CODE_SIGNING_REQUIRED=YES \
+            CODE_SIGNING_ALLOWED=YES \
+            2>&1 | tee "$RUNNER_TEMP/archive.log"
+
+      - name: Export signed IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>ad-hoc</string>
+            <key>teamID</key>
+            <string>$TEAM_ID</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>$BUNDLE_ID</key>
+              <string>$PROFILE_UUID</string>
+            </dict>
+            <key>stripSwiftSymbols</key>
+            <true/>
+          </dict>
+          </plist>
+          PLIST
+
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/Birka.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist"
+
+          IPA_PATH="$(find "$RUNNER_TEMP/export" -maxdepth 3 -name '*.ipa' -print -quit)"
+
+          if [[ -z "$IPA_PATH" ]]; then
+            echo "ERROR: IPA file was not created."
+            exit 1
+          fi
+
+          mkdir -p dist
+          cp "$IPA_PATH" dist/Birka.ipa
+
+      - name: Verify IPA metadata and signature
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/ipa-check"
+          unzip -q dist/Birka.ipa -d "$RUNNER_TEMP/ipa-check"
+
+          APP="$(find "$RUNNER_TEMP/ipa-check/Payload" -maxdepth 1 -type d -name '*.app' -print -quit)"
+          test -n "$APP"
+
+          PLIST="$APP/Info.plist"
+          EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST")
+
+          echo "Executable: $EXEC"
+          test -f "$APP/$EXEC"
+
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+          echo "IPA structure and signature verified."
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v5
         with:
-          name: Birka-ipa
-          path: out/*.ipa
-          retention-days: 30
+          name: Birka-IPA
+          path: dist/Birka.ipa
+          if-no-files-found: error
+          retention-days: 7
