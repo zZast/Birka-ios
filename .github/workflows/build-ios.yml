@@ -20,38 +20,49 @@ jobs:
       PROFILE_UUID: ${{ secrets.PROFILE_UUID }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-      - name: Extract project
+        uses: actions/checkout@v5
+      - name: Extract Xcode project
         shell: bash
         run: |
           set -euo pipefail
-          test -f Birka-iOS-cloud-build.zip
-          mkdir -p extracted
-          unzip -oq Birka-iOS-cloud-build.zip -d extracted
-          PROJECT_FILE="$(find extracted -name project.pbxproj -print -quit)"
-          if [[ -z "$PROJECT_FILE" ]]; then
-            echo "ERROR: Xcode project not found."
+          test -f Birka-iOS-cloud-build.zip || {
+            echo "ERROR: ZIP archive not found."
+            exit 1
+          }
+          mkdir -p "$RUNNER_TEMP/birka-extracted"
+          unzip -oq Birka-iOS-cloud-build.zip \
+            -d "$RUNNER_TEMP/birka-extracted"
+          PROJECT="$(find "$RUNNER_TEMP/birka-extracted" \
+            -type d -name '*.xcodeproj' -print -quit)"
+          if [[ -z "$PROJECT" ]]; then
+            echo "ERROR: Xcode project bundle not found."
+            echo "Archive contents:"
             unzip -l Birka-iOS-cloud-build.zip
             exit 1
           fi
-          PROJECT_DIR="$(dirname "$PROJECT_FILE")"
-          mkdir -p Birka
-          cp -R "$PROJECT_DIR"/. Birka/
-          PROJECT="$(find Birka -maxdepth 3 -name '*.xcodeproj' -print -quit)"
-          if [[ -z "$PROJECT" ]]; then
-            echo "ERROR: Xcode project bundle not found."
+          if [[ ! -f "$PROJECT/project.pbxproj" ]]; then
+            echo "ERROR: project.pbxproj not found."
             exit 1
           fi
           echo "PROJECT_FILE=$PROJECT" >> "$GITHUB_ENV"
-      - name: Detect scheme
+          echo "Xcode project found: $PROJECT"
+      - name: Detect Xcode scheme
         shell: bash
         run: |
           set -euo pipefail
           xcodebuild -list -project "$PROJECT_FILE"
           SCHEME="$(xcodebuild -list -json -project "$PROJECT_FILE" |
-            python3 -c 'import json,sys; print(json.load(sys.stdin)["project"]["schemes"][0])')"
+            python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          schemes = data["project"]["schemes"]
+          if not schemes:
+              raise SystemExit("No Xcode schemes found")
+          print("Birka" if "Birka" in schemes else schemes[0])
+          ')"
           echo "SCHEME=$SCHEME" >> "$GITHUB_ENV"
-      - name: Validate secrets
+          echo "Selected scheme: $SCHEME"
+      - name: Validate GitHub Secrets
         shell: bash
         env:
           P12_BASE64: ${{ secrets.P12_BASE64 }}
@@ -59,13 +70,20 @@ jobs:
           MOBILEPROVISION_BASE64: ${{ secrets.MOBILEPROVISION_BASE64 }}
         run: |
           set -euo pipefail
-          for key in P12_BASE64 P12_PASSWORD MOBILEPROVISION_BASE64 BUNDLE_ID TEAM_ID PROFILE_UUID; do
+          for key in \
+            P12_BASE64 \
+            P12_PASSWORD \
+            MOBILEPROVISION_BASE64 \
+            BUNDLE_ID \
+            TEAM_ID \
+            PROFILE_UUID
+          do
             if [[ -z "${!key:-}" ]]; then
-              echo "Missing secret: $key"
+              echo "Missing GitHub Secret: $key"
               exit 1
             fi
           done
-      - name: Install certificate and profile
+      - name: Install signing certificate and profile
         shell: bash
         env:
           P12_BASE64: ${{ secrets.P12_BASE64 }}
@@ -75,32 +93,67 @@ jobs:
           set -euo pipefail
           KEYCHAIN="$RUNNER_TEMP/birka.keychain-db"
           KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
-          printf '%s' "$P12_BASE64" | base64 -D > "$RUNNER_TEMP/certificate.p12"
-          printf '%s' "$MOBILEPROVISION_BASE64" | base64 -D > "$RUNNER_TEMP/profile.mobileprovision"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security import "$RUNNER_TEMP/certificate.p12" \
+          printf '%s' "$P12_BASE64" |
+            base64 -D > "$RUNNER_TEMP/signing.p12"
+          printf '%s' "$MOBILEPROVISION_BASE64" |
+            base64 -D > "$RUNNER_TEMP/profile.mobileprovision"
+          security create-keychain \
+            -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings \
+            -lut 21600 "$KEYCHAIN"
+          security unlock-keychain \
+            -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/signing.p12" \
             -P "$P12_PASSWORD" \
-            -A -t cert -f pkcs12 -k "$KEYCHAIN"
+            -A \
+            -t cert \
+            -f pkcs12 \
+            -k "$KEYCHAIN"
           security set-key-partition-list \
             -S apple-tool:,apple: \
-            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security list-keychains -d user -s "$KEYCHAIN"
-          security find-identity -v -p codesigning "$KEYCHAIN"
+            -s \
+            -k "$KEYCHAIN_PASSWORD" \
+            "$KEYCHAIN"
+          security list-keychains \
+            -d user -s "$KEYCHAIN"
+          security find-identity \
+            -v -p codesigning "$KEYCHAIN"
           security cms -D \
             -i "$RUNNER_TEMP/profile.mobileprovision" \
             > "$RUNNER_TEMP/profile.plist"
-          ACTUAL_UUID=$(/usr/libexec/PlistBuddy -c 'Print UUID' "$RUNNER_TEMP/profile.plist")
-          ACTUAL_TEAM=$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$RUNNER_TEMP/profile.plist")
-          ACTUAL_APP_ID=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$RUNNER_TEMP/profile.plist")
-          [[ "$ACTUAL_UUID" == "$PROFILE_UUID" ]] || exit 1
-          [[ "$ACTUAL_TEAM" == "$TEAM_ID" ]] || exit 1
-          [[ "$ACTUAL_APP_ID" == "$TEAM_ID.$BUNDLE_ID" ]] || exit 1
-          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          ACTUAL_UUID=$(
+            /usr/libexec/PlistBuddy \
+              -c 'Print UUID' \
+              "$RUNNER_TEMP/profile.plist"
+          )
+          ACTUAL_TEAM=$(
+            /usr/libexec/PlistBuddy \
+              -c 'Print :TeamIdentifier:0' \
+              "$RUNNER_TEMP/profile.plist"
+          )
+          ACTUAL_APP_ID=$(
+            /usr/libexec/PlistBuddy \
+              -c 'Print :Entitlements:application-identifier' \
+              "$RUNNER_TEMP/profile.plist"
+          )
+          [[ "$ACTUAL_UUID" == "$PROFILE_UUID" ]] || {
+            echo "Provisioning profile UUID mismatch."
+            exit 1
+          }
+          [[ "$ACTUAL_TEAM" == "$TEAM_ID" ]] || {
+            echo "Team ID mismatch."
+            exit 1
+          }
+          [[ "$ACTUAL_APP_ID" == "$TEAM_ID.$BUNDLE_ID" ]] || {
+            echo "Bundle ID mismatch."
+            echo "Profile ID: $ACTUAL_APP_ID"
+            exit 1
+          }
+          mkdir -p \
+            "$HOME/Library/MobileDevice/Provisioning Profiles"
           cp "$RUNNER_TEMP/profile.mobileprovision" \
             "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
-      - name: Archive application
+      - name: Archive iOS application
         shell: bash
         run: |
           set -o pipefail
@@ -148,12 +201,21 @@ jobs:
             -archivePath "$RUNNER_TEMP/Birka.xcarchive" \
             -exportPath "$RUNNER_TEMP/export" \
             -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist"
-          IPA="$(find "$RUNNER_TEMP/export" -name '*.ipa' -print -quit)"
-          test -n "$IPA"
+          IPA_PATH="$(
+            find "$RUNNER_TEMP/export" \
+              -maxdepth 3 \
+              -name '*.ipa' \
+              -print -quit
+          )"
+          if [[ -z "$IPA_PATH" ]]; then
+            echo "ERROR: IPA file was not created."
+            exit 1
+          fi
           mkdir -p dist
-          cp "$IPA" dist/Birka.ipa
+          cp "$IPA_PATH" dist/Birka.ipa
+          echo "IPA successfully created."
       - name: Upload IPA artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: Birka-IPA
           path: dist/Birka.ipa
