@@ -33,10 +33,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [[ ! -f Birka-iOS-cloud-build.zip ]]; then
-            echo "ERROR: ZIP archive not found."
-            exit 1
-          fi
+          test -f Birka-iOS-cloud-build.zip
 
           mkdir -p "$RUNNER_TEMP/birka-extracted"
 
@@ -52,20 +49,14 @@ jobs:
             exit 1
           fi
 
-          if [[ ! -f "$PROJECT/project.pbxproj" ]]; then
-            echo "ERROR: project.pbxproj not found."
-            exit 1
-          fi
+          test -f "$PROJECT/project.pbxproj"
 
           echo "PROJECT_FILE=$PROJECT" >> "$GITHUB_ENV"
-          echo "Xcode project found: $PROJECT"
 
       - name: Detect Xcode scheme
         shell: bash
         run: |
           set -euo pipefail
-
-          xcodebuild -list -project "$PROJECT_FILE"
 
           SCHEME="$(xcodebuild -list -json \
             -project "$PROJECT_FILE" |
@@ -79,7 +70,6 @@ jobs:
           ')"
 
           echo "SCHEME=$SCHEME" >> "$GITHUB_ENV"
-          echo "Selected scheme: $SCHEME"
 
       - name: Validate GitHub Secrets
         shell: bash
@@ -104,7 +94,7 @@ jobs:
             fi
           done
 
-          echo "All required secrets are present."
+          echo "All secrets are present."
 
       - name: Install signing certificate and profile
         shell: bash
@@ -114,11 +104,12 @@ jobs:
           MOBILEPROVISION_BASE64: ${{ secrets.MOBILEPROVISION_BASE64 }}
         run: |
           set -euo pipefail
+          umask 077
 
           KEYCHAIN="$RUNNER_TEMP/birka.keychain-db"
           KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
 
-          echo "Decoding signing certificate..."
+          echo "Decoding certificate..."
 
           printf '%s' "$P12_BASE64" |
             base64 -D > "$RUNNER_TEMP/signing.p12"
@@ -126,31 +117,40 @@ jobs:
           printf '%s' "$MOBILEPROVISION_BASE64" |
             base64 -D > "$RUNNER_TEMP/profile.mobileprovision"
 
-          if [[ ! -s "$RUNNER_TEMP/signing.p12" ]]; then
-            echo "ERROR: P12 file is empty."
-            exit 1
-          fi
+          echo "Validating original P12..."
 
-          if [[ ! -s "$RUNNER_TEMP/profile.mobileprovision" ]]; then
-            echo "ERROR: Provisioning profile is empty."
-            exit 1
-          fi
-
-          echo "Checking P12 certificate and password..."
-
-          if ! openssl pkcs12 \
+          openssl pkcs12 \
             -in "$RUNNER_TEMP/signing.p12" \
             -passin env:P12_PASSWORD \
-            -info -noout \
-            2>"$RUNNER_TEMP/p12-check.log"; then
-            echo "ERROR: P12 validation failed."
-            cat "$RUNNER_TEMP/p12-check.log"
-            exit 1
-          fi
+            -info -noout
 
-          echo "P12 validation successful."
+          echo "Converting certificate to Apple-compatible format..."
 
-          echo "Creating temporary keychain..."
+          openssl pkcs12 \
+            -in "$RUNNER_TEMP/signing.p12" \
+            -passin env:P12_PASSWORD \
+            -nodes \
+            -out "$RUNNER_TEMP/signing.pem"
+
+          openssl pkcs12 \
+            -export \
+            -in "$RUNNER_TEMP/signing.pem" \
+            -out "$RUNNER_TEMP/signing-apple.p12" \
+            -passout env:P12_PASSWORD \
+            -keypbe PBE-SHA1-3DES \
+            -certpbe PBE-SHA1-3DES \
+            -macalg sha1
+
+          rm -f "$RUNNER_TEMP/signing.pem"
+
+          echo "Checking converted certificate..."
+
+          openssl pkcs12 \
+            -in "$RUNNER_TEMP/signing-apple.p12" \
+            -passin env:P12_PASSWORD \
+            -info -noout
+
+          echo "Creating keychain..."
 
           security create-keychain \
             -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
@@ -161,13 +161,13 @@ jobs:
           security unlock-keychain \
             -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
 
-          echo "Importing signing certificate..."
+          echo "Importing converted certificate..."
 
-          security import "$RUNNER_TEMP/signing.p12" \
+          security import "$RUNNER_TEMP/signing-apple.p12" \
             -P "$P12_PASSWORD" \
-            -A \
             -f pkcs12 \
-            -k "$KEYCHAIN"
+            -k "$KEYCHAIN" \
+            -A
 
           security set-key-partition-list \
             -S apple-tool:,apple: \
@@ -178,7 +178,7 @@ jobs:
           security list-keychains \
             -d user -s "$KEYCHAIN"
 
-          echo "Checking code signing identity..."
+          echo "Checking signing identity..."
 
           security find-identity \
             -v -p codesigning "$KEYCHAIN"
@@ -207,21 +207,21 @@ jobs:
               "$RUNNER_TEMP/profile.plist"
           )
 
-          if [[ "$ACTUAL_UUID" != "$PROFILE_UUID" ]]; then
-            echo "ERROR: Provisioning profile UUID mismatch."
+          [[ "$ACTUAL_UUID" == "$PROFILE_UUID" ]] || {
+            echo "ERROR: UUID mismatch."
             exit 1
-          fi
+          }
 
-          if [[ "$ACTUAL_TEAM" != "$TEAM_ID" ]]; then
+          [[ "$ACTUAL_TEAM" == "$TEAM_ID" ]] || {
             echo "ERROR: Team ID mismatch."
             exit 1
-          fi
+          }
 
-          if [[ "$ACTUAL_APP_ID" != "$TEAM_ID.$BUNDLE_ID" ]]; then
+          [[ "$ACTUAL_APP_ID" == "$TEAM_ID.$BUNDLE_ID" ]] || {
             echo "ERROR: Bundle ID mismatch."
             echo "Profile ID: $ACTUAL_APP_ID"
             exit 1
-          fi
+          }
 
           mkdir -p \
             "$HOME/Library/MobileDevice/Provisioning Profiles"
@@ -297,7 +297,6 @@ jobs:
           fi
 
           mkdir -p dist
-
           cp "$IPA_PATH" dist/Birka.ipa
 
           echo "IPA successfully created."
