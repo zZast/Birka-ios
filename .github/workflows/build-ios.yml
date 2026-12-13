@@ -101,7 +101,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          APP="$(find "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos" -maxdepth 1 -type d -name '*.app' -print -quit)"
+          PRODUCTS="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos"
+          APP="$(find "$PRODUCTS" -maxdepth 1 -type d -name '*.app' -print -quit)"
 
           if [[ -z "$APP" ]]; then
             echo "ERROR: Built .app not found."
@@ -109,12 +110,40 @@ jobs:
             exit 1
           fi
 
-          EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")
+          echo "Found app: $APP"
+          echo "App contents:"
+          ls -lah "$APP"
 
-          if [[ ! -f "$APP/$EXEC" ]]; then
-            echo "ERROR: App executable not found: $EXEC"
+          INFO="$APP/Info.plist"
+
+          if [[ ! -f "$INFO" ]]; then
+            echo "ERROR: Info.plist not found."
             exit 1
           fi
+
+          EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$INFO" 2>/dev/null || true)
+
+          if [[ -z "$EXEC" ]]; then
+            echo "CFBundleExecutable is missing. Searching for executable..."
+
+            EXEC_FILE="$(find "$APP" -maxdepth 1 -type f -perm -111 -print -quit)"
+
+            if [[ -z "$EXEC_FILE" ]]; then
+              echo "ERROR: No executable found in app bundle."
+              echo "Info.plist contents:"
+              plutil -p "$INFO" || true
+              exit 1
+            fi
+
+            EXEC="$(basename "$EXEC_FILE")"
+          fi
+
+          if [[ ! -f "$APP/$EXEC" ]]; then
+            echo "ERROR: Executable not found: $EXEC"
+            exit 1
+          fi
+
+          echo "Executable: $EXEC"
 
           mkdir -p dist/Payload
           cp -R "$APP" dist/Payload/
