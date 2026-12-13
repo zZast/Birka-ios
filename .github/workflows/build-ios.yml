@@ -7,7 +7,7 @@ on:
     branches:
       - main
     paths:
-      - 'Birka-iOS-cloud-build.zip'
+      - 'Birka-iOS-cloud-build-updated.zip'
       - '.github/workflows/build-ios.yml'
 
 permissions:
@@ -27,36 +27,63 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test -f Birka-iOS-cloud-build.zip
-          mkdir -p "$RUNNER_TEMP/birka-extracted"
-          unzip -oq Birka-iOS-cloud-build.zip -d "$RUNNER_TEMP/birka-extracted"
 
-          PROJECT="$(find "$RUNNER_TEMP/birka-extracted" -type d -name '*.xcodeproj' -print -quit)"
-          if [[ -z "$PROJECT" ]]; then
-            echo "ERROR: Xcode project bundle not found."
-            unzip -l Birka-iOS-cloud-build.zip
+          ZIP="Birka-iOS-cloud-build-updated.zip"
+
+          if [[ ! -f "$ZIP" ]]; then
+            echo "ERROR: Archive not found: $ZIP"
+            echo "Files in repository:"
+            ls -lah
             exit 1
           fi
-          test -f "$PROJECT/project.pbxproj"
+
+          mkdir -p "$RUNNER_TEMP/birka-extracted"
+          unzip -oq "$ZIP" -d "$RUNNER_TEMP/birka-extracted"
+
+          echo "Archive contents:"
+          find "$RUNNER_TEMP/birka-extracted" -maxdepth 4 -print
+
+          PROJECT="$(find "$RUNNER_TEMP/birka-extracted" -type d -name '*.xcodeproj' -print -quit)"
+
+          if [[ -z "$PROJECT" ]]; then
+            echo "ERROR: Xcode project bundle not found."
+            echo "Archive listing:"
+            unzip -l "$ZIP"
+            exit 1
+          fi
+
+          if [[ ! -f "$PROJECT/project.pbxproj" ]]; then
+            echo "ERROR: project.pbxproj not found inside $PROJECT"
+            exit 1
+          fi
+
           echo "PROJECT_FILE=$PROJECT" >> "$GITHUB_ENV"
 
       - name: Detect Xcode scheme
         shell: bash
         run: |
           set -euo pipefail
-          SCHEME="$(xcodebuild -list -json -project "$PROJECT_FILE" | python3 -c '
+
+          xcodebuild -list -json -project "$PROJECT_FILE" > "$RUNNER_TEMP/xcode-list.json"
+
+          SCHEME="$(python3 -c '
           import json, sys
-          schemes = json.load(sys.stdin)["project"]["schemes"]
+          with open(sys.argv[1]) as f:
+              data = json.load(f)
+          schemes = data["project"]["schemes"]
           if not schemes:
-              raise SystemExit("No Xcode schemes found")
+              raise SystemExit("ERROR: No Xcode schemes found")
           print("Birka" if "Birka" in schemes else schemes[0])
-          ')"
+          ' "$RUNNER_TEMP/xcode-list.json")"
+
+          echo "Selected scheme: $SCHEME"
           echo "SCHEME=$SCHEME" >> "$GITHUB_ENV"
 
       - name: Build unsigned app
         shell: bash
         run: |
           set -o pipefail
+
           xcodebuild \
             -project "$PROJECT_FILE" \
             -scheme "$SCHEME" \
@@ -73,21 +100,32 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           APP="$(find "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos" -maxdepth 1 -type d -name '*.app' -print -quit)"
+
           if [[ -z "$APP" ]]; then
             echo "ERROR: Built .app not found."
-            find "$RUNNER_TEMP/DerivedData/Build/Products" -maxdepth 4 -print
+            find "$RUNNER_TEMP/DerivedData/Build/Products" -maxdepth 5 -print
             exit 1
           fi
 
           EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")
-          test -f "$APP/$EXEC"
+
+          if [[ ! -f "$APP/$EXEC" ]]; then
+            echo "ERROR: App executable not found: $EXEC"
+            exit 1
+          fi
 
           mkdir -p dist/Payload
           cp -R "$APP" dist/Payload/
-          (cd dist && /usr/bin/zip -qry Birka.ipa Payload)
+
+          cd dist
+          /usr/bin/zip -qry Birka.ipa Payload
+          cd ..
+
           test -s dist/Birka.ipa
-          echo "Created unsigned IPA:"
+
+          echo "IPA successfully created:"
           ls -lh dist/Birka.ipa
 
       - name: Upload IPA artifact
