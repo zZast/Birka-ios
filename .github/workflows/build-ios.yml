@@ -1,5 +1,5 @@
 
-name: Build unsigned Birka IPA
+name: Build Birka IPA
 
 on:
   workflow_dispatch:
@@ -7,158 +7,111 @@ on:
     branches:
       - main
     paths:
-      - 'Birka-iOS-cloud-build-updated.zip'
-      - '.github/workflows/build-ios.yml'
+      - "Birka/**"
+      - ".github/workflows/build-ios.yml"
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build unsigned IPA
     runs-on: macos-15
-    timeout-minutes: 40
+    timeout-minutes: 30
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Extract Xcode project
+      - name: Check project
         shell: bash
         run: |
           set -euo pipefail
+          test -f Birka/Birka.xcodeproj/project.pbxproj
+          test -f Birka/Birka/Info.plist
+          test -f Birka/Birka/App.swift
 
-          ZIP="Birka-iOS-cloud-build-updated.zip"
-
-          if [[ ! -f "$ZIP" ]]; then
-            echo "ERROR: Archive not found: $ZIP"
-            echo "Files in repository:"
-            ls -lah
-            exit 1
-          fi
-
-          mkdir -p "$RUNNER_TEMP/birka-extracted"
-          unzip -oq "$ZIP" -d "$RUNNER_TEMP/birka-extracted"
-
-          echo "Archive contents:"
-          find "$RUNNER_TEMP/birka-extracted" -maxdepth 4 -print
-
-          PROJECT="$(find "$RUNNER_TEMP/birka-extracted" -type d -name '*.xcodeproj' -print -quit)"
-
-          if [[ -z "$PROJECT" ]]; then
-            echo "ERROR: Xcode project bundle not found."
-            echo "Archive listing:"
-            unzip -l "$ZIP"
-            exit 1
-          fi
-
-          if [[ ! -f "$PROJECT/project.pbxproj" ]]; then
-            echo "ERROR: project.pbxproj not found inside $PROJECT"
-            exit 1
-          fi
-
-          echo "PROJECT_FILE=$PROJECT" >> "$GITHUB_ENV"
-
-      - name: Detect Xcode scheme
+      - name: Fix Info.plist
         shell: bash
         run: |
           set -euo pipefail
+          PLIST="Birka/Birka/Info.plist"
 
-          xcodebuild -list -json -project "$PROJECT_FILE" > "$RUNNER_TEMP/xcode-list.json"
+          if ! /usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$PLIST" >/dev/null 2>&1; then
+            /usr/libexec/PlistBuddy -c "Add :CFBundleExecutable string Birka" "$PLIST"
+          fi
 
-          SCHEME="$(python3 -c '
-          import json, sys
-          with open(sys.argv[1]) as f:
-              data = json.load(f)
-          schemes = data["project"]["schemes"]
-          if not schemes:
-              raise SystemExit("ERROR: No Xcode schemes found")
-          print("Birka" if "Birka" in schemes else schemes[0])
-          ' "$RUNNER_TEMP/xcode-list.json")"
-
-          echo "Selected scheme: $SCHEME"
-          echo "SCHEME=$SCHEME" >> "$GITHUB_ENV"
+          plutil -lint "$PLIST"
 
       - name: Build unsigned app
         shell: bash
         run: |
-          set -o pipefail
+          set -euo pipefail
 
           xcodebuild \
-            -project "$PROJECT_FILE" \
-            -scheme "$SCHEME" \
+            -project Birka/Birka.xcodeproj \
+            -scheme Birka \
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            BUNDLE_ID=ru.relaxdev.birka \
+            PRODUCT_BUNDLE_IDENTIFIER=ru.relaxdev.birka \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             build 2>&1 | tee "$RUNNER_TEMP/build.log"
 
-      - name: Package unsigned IPA
+      - name: Verify and package IPA
         shell: bash
         run: |
           set -euo pipefail
 
-          PRODUCTS="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos"
-          APP="$(find "$PRODUCTS" -maxdepth 1 -type d -name '*.app' -print -quit)"
+          APP="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Birka.app"
 
-          if [[ -z "$APP" ]]; then
-            echo "ERROR: Built .app not found."
-            find "$RUNNER_TEMP/DerivedData/Build/Products" -maxdepth 5 -print
+          if [ ! -d "$APP" ]; then
+            echo "ERROR: Birka.app not found"
             exit 1
           fi
 
-          echo "Found app: $APP"
-          echo "App contents:"
-          ls -lah "$APP"
-
-          INFO="$APP/Info.plist"
-
-          if [[ ! -f "$INFO" ]]; then
-            echo "ERROR: Info.plist not found."
+          if [ ! -f "$APP/Birka" ]; then
+            echo "ERROR: Executable Birka not found"
+            ls -lah "$APP"
             exit 1
           fi
 
-          EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$INFO" 2>/dev/null || true)
+          APP_SIZE=$(du -sk "$APP" | awk '{print $1}')
+          EXEC_SIZE=$(stat -f%z "$APP/Birka")
 
-          if [[ -z "$EXEC" ]]; then
-            echo "CFBundleExecutable is missing. Searching for executable..."
+          echo "App size: ${APP_SIZE} KB"
+          echo "Executable size: ${EXEC_SIZE} bytes"
 
-            EXEC_FILE="$(find "$APP" -maxdepth 1 -type f -perm -111 -print -quit)"
-
-            if [[ -z "$EXEC_FILE" ]]; then
-              echo "ERROR: No executable found in app bundle."
-              echo "Info.plist contents:"
-              plutil -p "$INFO" || true
-              exit 1
-            fi
-
-            EXEC="$(basename "$EXEC_FILE")"
-          fi
-
-          if [[ ! -f "$APP/$EXEC" ]]; then
-            echo "ERROR: Executable not found: $EXEC"
+          if [ "$EXEC_SIZE" -lt 10000 ]; then
+            echo "ERROR: Executable is suspiciously small"
             exit 1
           fi
 
-          echo "Executable: $EXEC"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier ru.relaxdev.birka" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable Birka" "$APP/Info.plist"
+
+          echo "Checking application metadata:"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist"
 
           mkdir -p dist/Payload
-          cp -R "$APP" dist/Payload/
+          cp -R "$APP" dist/Payload/Birka.app
 
           cd dist
-          /usr/bin/zip -qry Birka.ipa Payload
-          cd ..
+          zip -qry Birka.ipa Payload
 
-          test -s dist/Birka.ipa
+          echo "IPA size:"
+          ls -lh Birka.ipa
 
-          echo "IPA successfully created:"
-          ls -lh dist/Birka.ipa
+          unzip -l Birka.ipa
 
-      - name: Upload IPA artifact
-        uses: actions/upload-artifact@v5
+          test -s Birka.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
         with:
           name: Birka-unsigned-IPA
           path: dist/Birka.ipa
