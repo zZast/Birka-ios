@@ -4,11 +4,7 @@ name: Build Birka IPA
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
-    paths:
-      - "Birka/**"
-      - ".github/workflows/build-ios.yml"
+    branches: [main]
 
 permissions:
   contents: read
@@ -22,19 +18,36 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Check project
+      - name: Extract project
         shell: bash
         run: |
           set -euo pipefail
-          test -f Birka/Birka.xcodeproj/project.pbxproj
-          test -f Birka/Birka/Info.plist
-          test -f Birka/Birka/App.swift
 
-      - name: Fix Info.plist
+          ZIP="Birka-iOS-cloud-build-updated.zip"
+
+          if [ ! -f "$ZIP" ]; then
+            echo "ERROR: Archive not found: $ZIP"
+            ls -lah
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/birka-source"
+          unzip -q "$ZIP" -d "$RUNNER_TEMP/birka-source"
+
+          PROJECT="$RUNNER_TEMP/birka-source/Birka/Birka.xcodeproj"
+          PLIST="$RUNNER_TEMP/birka-source/Birka/Birka/Info.plist"
+
+          test -d "$PROJECT"
+          test -f "$PLIST"
+
+          echo "Project extracted successfully"
+
+      - name: Prepare Info.plist
         shell: bash
         run: |
           set -euo pipefail
-          PLIST="Birka/Birka/Info.plist"
+
+          PLIST="$RUNNER_TEMP/birka-source/Birka/Birka/Info.plist"
 
           if ! /usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$PLIST" >/dev/null 2>&1; then
             /usr/libexec/PlistBuddy -c "Add :CFBundleExecutable string Birka" "$PLIST"
@@ -47,8 +60,10 @@ jobs:
         run: |
           set -euo pipefail
 
+          PROJECT="$RUNNER_TEMP/birka-source/Birka/Birka.xcodeproj"
+
           xcodebuild \
-            -project Birka/Birka.xcodeproj \
+            -project "$PROJECT" \
             -scheme Birka \
             -configuration Release \
             -sdk iphoneos \
@@ -68,52 +83,38 @@ jobs:
 
           APP="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Birka.app"
 
-          if [ ! -d "$APP" ]; then
-            echo "ERROR: Birka.app not found"
-            exit 1
-          fi
-
-          if [ ! -f "$APP/Birka" ]; then
-            echo "ERROR: Executable Birka not found"
-            ls -lah "$APP"
-            exit 1
-          fi
+          test -d "$APP"
+          test -f "$APP/Birka"
 
           APP_SIZE=$(du -sk "$APP" | awk '{print $1}')
           EXEC_SIZE=$(stat -f%z "$APP/Birka")
 
-          echo "App size: ${APP_SIZE} KB"
-          echo "Executable size: ${EXEC_SIZE} bytes"
+          echo "APP SIZE: ${APP_SIZE} KB"
+          echo "EXECUTABLE SIZE: ${EXEC_SIZE} bytes"
 
           if [ "$EXEC_SIZE" -lt 10000 ]; then
-            echo "ERROR: Executable is suspiciously small"
+            echo "ERROR: Executable is too small"
             exit 1
           fi
 
           /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier ru.relaxdev.birka" "$APP/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable Birka" "$APP/Info.plist"
 
-          echo "Checking application metadata:"
-          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist"
-          /usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist"
+          mkdir -p "$RUNNER_TEMP/package/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/package/Payload/Birka.app"
 
-          mkdir -p dist/Payload
-          cp -R "$APP" dist/Payload/Birka.app
+          cd "$RUNNER_TEMP/package"
+          zip -qry "$GITHUB_WORKSPACE/Birka.ipa" Payload
 
-          cd dist
-          zip -qry Birka.ipa Payload
+          echo "FINAL IPA:"
+          ls -lh "$GITHUB_WORKSPACE/Birka.ipa"
 
-          echo "IPA size:"
-          ls -lh Birka.ipa
-
-          unzip -l Birka.ipa
-
-          test -s Birka.ipa
+          unzip -l "$GITHUB_WORKSPACE/Birka.ipa"
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
           name: Birka-unsigned-IPA
-          path: dist/Birka.ipa
+          path: Birka.ipa
           if-no-files-found: error
           retention-days: 7
